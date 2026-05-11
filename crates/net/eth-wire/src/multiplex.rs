@@ -32,6 +32,62 @@ use reth_ethereum_forks::ForkFilter;
 use tokio::sync::{mpsc, mpsc::UnboundedSender};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+/// Soft cap for per-connection outbound RLPx messages waiting in the multiplexer.
+///
+/// The cap is soft because the next message size is only known after polling a protocol stream.
+/// The buffer may exceed this by at most one message before producer polling is paused.
+///
+/// The lower [`P2PStream`] sink admits two outbound messages and rejects uncompressed payloads above
+/// 16 MiB, so 32 MiB mirrors the largest payload volume the lower p2p layer is already prepared to
+/// buffer.
+const MAX_MUX_OUT_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug)]
+struct OutBuffer {
+    messages: VecDeque<Bytes>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl Default for OutBuffer {
+    fn default() -> Self {
+        Self { messages: Default::default(), bytes: 0, max_bytes: MAX_MUX_OUT_BUFFER_BYTES }
+    }
+}
+
+impl OutBuffer {
+    fn push_back(&mut self, msg: Bytes) {
+        self.bytes =
+            self.bytes.checked_add(msg.len()).expect("outbound mux buffer byte count overflow");
+        self.messages.push_back(msg);
+    }
+
+    fn pop_front(&mut self) -> Option<Bytes> {
+        let msg = self.messages.pop_front()?;
+        self.bytes =
+            self.bytes.checked_sub(msg.len()).expect("outbound mux buffer byte count underflow");
+        Some(msg)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    const fn is_full(&self) -> bool {
+        self.bytes >= self.max_bytes
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProducerPoll {
+    /// Producer has no message ready right now; other producers may still make progress.
+    Pending,
+    /// The mux buffer reached its cap; stop polling all producers until downstream drains it.
+    Full,
+    /// Producer closed; shutdown message delivery.
+    Closed,
+}
+
 /// A Stream and Sink type that wraps a raw rlpx stream [`P2PStream`] and handles message ID
 /// multiplexing.
 #[derive(Debug)]
@@ -251,7 +307,7 @@ struct MultiplexInner<St> {
     /// All the subprotocols that are multiplexed on top of the raw p2p stream
     protocols: Vec<ProtocolStream>,
     /// Buffer for outgoing messages on the wire.
-    out_buffer: VecDeque<Bytes>,
+    out_buffer: OutBuffer,
 }
 
 impl<St> MultiplexInner<St> {
@@ -562,8 +618,8 @@ where
                 }
             }
 
-            // advance primary out
-            loop {
+            // advance primary out if possible
+            while !this.inner.out_buffer.is_full() {
                 match this.primary.from_primary.poll_next_unpin(cx) {
                     Poll::Ready(Some(msg)) => {
                         this.inner.out_buffer.push_back(msg);
@@ -579,20 +635,14 @@ where
             // advance all satellites
             for idx in (0..this.inner.protocols.len()).rev() {
                 let mut proto = this.inner.protocols.swap_remove(idx);
-                loop {
-                    match proto.poll_next_unpin(cx) {
-                        Poll::Ready(Some(Err(err))) => {
-                            return Poll::Ready(Some(Err(P2PStreamError::Io(err).into())))
-                        }
-                        Poll::Ready(Some(Ok(msg))) => {
-                            this.inner.out_buffer.push_back(msg);
-                        }
-                        Poll::Ready(None) => return Poll::Ready(None),
-                        Poll::Pending => {
-                            this.inner.protocols.push(proto);
-                            break
-                        }
-                    }
+                let outcome = proto.poll_into_out_buffer(cx, &mut this.inner.out_buffer);
+                this.inner.protocols.push(proto);
+
+                match outcome {
+                    Ok(ProducerPoll::Pending) => {}
+                    Ok(ProducerPoll::Full) => break,
+                    Ok(ProducerPoll::Closed) => return Poll::Ready(None),
+                    Err(err) => return Poll::Ready(Some(Err(P2PStreamError::Io(err).into()))),
                 }
             }
 
@@ -717,6 +767,24 @@ impl ProtocolStream {
     fn send_raw(&self, msg: BytesMut) {
         let _ = self.unmask_id(msg).map(|msg| self.to_satellite.send(msg));
     }
+
+    /// Drains this protocol into `out_buffer` until it blocks, closes, errors, or hits the soft cap.
+    ///
+    /// `Full` tells the caller to stop polling producers until the underlying [`P2PStream`] drains.
+    fn poll_into_out_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        out_buffer: &mut OutBuffer,
+    ) -> Result<ProducerPoll, io::Error> {
+        while !out_buffer.is_full() {
+            match self.poll_next_unpin(cx) {
+                Poll::Ready(Some(msg)) => out_buffer.push_back(msg?),
+                Poll::Ready(None) => return Ok(ProducerPoll::Closed),
+                Poll::Pending => return Ok(ProducerPoll::Pending),
+            }
+        }
+        Ok(ProducerPoll::Full)
+    }
 }
 
 impl Stream for ProtocolStream {
@@ -787,9 +855,98 @@ mod tests {
         },
         UnauthedEthStream, UnauthedP2PStream,
     };
+    use futures::{stream, task::noop_waker_ref};
     use reth_eth_wire_types::EthNetworkPrimitives;
+    use std::task::Poll;
     use tokio::{net::TcpListener, sync::oneshot};
     use tokio_util::codec::Decoder;
+
+    #[derive(Debug)]
+    struct PendingPrimary {
+        _proxy: ProtocolProxy,
+    }
+
+    impl Stream for PendingPrimary {
+        type Item = Result<(), P2PStreamError>;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+
+    #[derive(Debug)]
+    struct StalledTransport;
+
+    impl Stream for StalledTransport {
+        type Item = io::Result<BytesMut>;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+
+    impl Sink<Bytes> for StalledTransport {
+        type Error = io::Error;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Pending
+        }
+
+        fn start_send(self: Pin<&mut Self>, _item: Bytes) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Pending
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn satellite_mux_stops_polling_protocols_when_out_buffer_is_full() {
+        let (hello, _) = test_hello();
+        let shared_capabilities =
+            SharedCapabilities::try_new(hello.protocols.clone(), hello.message().capabilities)
+                .unwrap();
+        let conn = P2PStream::new(StalledTransport, shared_capabilities);
+        let eth = conn.shared_capabilities().eth().unwrap().clone();
+
+        let mut st = RlpxProtocolMultiplexer::new(conn)
+            .into_satellite_stream(eth.capability().as_ref(), |proxy| PendingPrimary {
+                _proxy: proxy,
+            })
+            .unwrap();
+        const MESSAGE_COUNT: usize = 4096;
+        const MESSAGE_BYTES: usize = 1024;
+        st.inner.out_buffer.max_bytes = 4 * MESSAGE_BYTES + 1;
+        st.install_protocol(&TestProtoMessage::capability(), |_conn| {
+            stream::iter((0..MESSAGE_COUNT).map(|_| {
+                let mut msg = BytesMut::zeroed(MESSAGE_BYTES);
+                msg[0] = TestProtoMessage::ping().message_type as u8;
+                msg
+            }))
+        })
+        .unwrap();
+
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(Pin::new(&mut st).poll_next(&mut cx).is_pending());
+
+        assert!(st.inner.out_buffer.bytes > st.inner.out_buffer.max_bytes);
+        assert!(st.inner.out_buffer.bytes <= st.inner.out_buffer.max_bytes + MESSAGE_BYTES);
+        assert!(st.inner.out_buffer.messages.len() < MESSAGE_COUNT);
+    }
 
     #[tokio::test]
     async fn eth_satellite() {
